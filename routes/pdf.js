@@ -2,15 +2,19 @@ const express = require('express');
 const router = express.Router();
 const fs = require('fs');
 const path = require('path');
-const { protect, requireActiveSubscription } = require('../middleware/auth');
+const { protect, requireSchoolAccess } = require('../middleware/auth');
 const FeeHistory = require('../models/FeeHistory');
 const Student = require('../models/Student');
 const School = require('../models/School');
 const SalaryHistory = require('../models/SalaryHistory');
 const Teacher = require('../models/Teacher');
+const { escapeHtml, fileSafeName } = require('../utils/http');
 
 function getLogoDataUri(logoPath) {
   if (!logoPath) return '';
+  if (typeof logoPath === 'string' && logoPath.startsWith('data:image/')) {
+    return /^data:image\/[a-zA-Z0-9.+-]+;base64,[a-zA-Z0-9+/=]+$/.test(logoPath) ? logoPath : '';
+  }
   try {
     const uploadDir = process.env.VERCEL ? '/tmp' : path.join(__dirname, '..', 'uploads');
     const filename = logoPath.replace('/uploads/', '');
@@ -26,7 +30,7 @@ function getLogoDataUri(logoPath) {
   }
 }
 
-router.get('/receipt/:studentId', protect, requireActiveSubscription, async (req, res) => {
+router.get('/receipt/:studentId', protect, requireSchoolAccess, async (req, res) => {
   try {
     const student = await Student.findById(req.params.studentId);
     if (!student) return res.status(404).json({ message: 'Student not found' });
@@ -34,7 +38,7 @@ router.get('/receipt/:studentId', protect, requireActiveSubscription, async (req
       return res.status(403).json({ message: 'Not authorized' });
     }
     const school = await School.findById(student.school);
-    const feeHistory = await FeeHistory.find({ student: req.params.studentId }).sort({ year: 1, monthIndex: 1 });
+    const feeHistory = await FeeHistory.find({ school: student.school, student: req.params.studentId }).sort({ year: 1, monthIndex: 1 });
     const logoDataUri = getLogoDataUri(school?.logo);
     const totalPaid = feeHistory.reduce((sum, f) => sum + (f.paidAmount || 0), 0);
     const totalDue = feeHistory.reduce((sum, f) => sum + (f.remainingAmount || 0), 0);
@@ -43,7 +47,7 @@ router.get('/receipt/:studentId', protect, requireActiveSubscription, async (req
     const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
     const historyRows = feeHistory.map(f => `
       <tr>
-        <td style="padding: 8px; border-bottom: 1px solid #eee;">${f.month} ${f.year}</td>
+        <td style="padding: 8px; border-bottom: 1px solid #eee;">${escapeHtml(f.month)} ${f.year}</td>
         <td style="padding: 8px; border-bottom: 1px solid #eee; text-align: center;">PKR ${(f.monthlyFee || 0).toLocaleString()}</td>
         <td style="padding: 8px; border-bottom: 1px solid #eee; text-align: center;">PKR ${(f.paidAmount || 0).toLocaleString()}</td>
         <td style="padding: 8px; border-bottom: 1px solid #eee; text-align: center;">PKR ${(f.remainingAmount || 0).toLocaleString()}</td>
@@ -52,7 +56,7 @@ router.get('/receipt/:studentId', protect, requireActiveSubscription, async (req
             f.paymentStatus === 'Paid' ? 'background: #22c55e20; color: #22c55e;' :
             f.paymentStatus === 'Partially Paid' ? 'background: #f59e0b20; color: #f59e0b;' :
             'background: #ef444420; color: #ef4444;'
-          }">${f.paymentStatus}</span>
+          }">${escapeHtml(f.paymentStatus)}</span>
         </td>
         <td style="padding: 8px; border-bottom: 1px solid #eee; text-align: center; font-size: 11px;">${f.paymentDate ? new Date(f.paymentDate).toLocaleDateString() : '-'}</td>
       </tr>
@@ -62,7 +66,7 @@ router.get('/receipt/:studentId', protect, requireActiveSubscription, async (req
       <html>
       <head>
         <meta charset="UTF-8">
-        <title>Student Fee Statement - ${student.name}</title>
+        <title>Student Fee Statement - ${escapeHtml(student.name)}</title>
         <style>
           body { font-family: Arial, sans-serif; margin: 30px; color: #333; }
           .receipt { max-width: 850px; margin: auto; border: 2px solid #5e17eb; border-radius: 16px; padding: 40px; }
@@ -95,9 +99,9 @@ router.get('/receipt/:studentId', protect, requireActiveSubscription, async (req
       <body>
         <div class="receipt">
           <div class="header">
-            ${logoDataUri ? `<img src="${logoDataUri}" style="height: 60px; margin-bottom: 10px;" />` : ''}
-            <h1>${school ? school.schoolName : 'School Name'}</h1>
-            <p>${school ? school.address || '' : ''} ${school && school.phone ? '| ' + school.phone : ''}</p>
+            ${logoDataUri ? `<img src="${escapeHtml(logoDataUri)}" style="height: 60px; margin-bottom: 10px;" />` : ''}
+            <h1>${school ? escapeHtml(school.schoolName) : 'School Name'}</h1>
+            <p>${school ? escapeHtml(school.address) : ''} ${school && school.phone ? '| ' + escapeHtml(school.phone) : ''}</p>
           </div>
           <div class="receipt-no">
             <span>Statement Generated: ${days[now.getDay()]}, ${now.getDate()} ${months[now.getMonth()]} ${now.getFullYear()}</span>
@@ -105,15 +109,15 @@ router.get('/receipt/:studentId', protect, requireActiveSubscription, async (req
           <div class="student-info">
             <div>
               <div class="label">Student Name</div>
-              <div class="value">${student.name}</div>
+              <div class="value">${escapeHtml(student.name)}</div>
             </div>
             <div>
               <div class="label">Father Name</div>
-              <div class="value">${student.fatherName}</div>
+              <div class="value">${escapeHtml(student.fatherName)}</div>
             </div>
             <div>
               <div class="label">Class</div>
-              <div class="value">${student.class} - ${student.section}</div>
+              <div class="value">${escapeHtml(student.class)} - ${escapeHtml(student.section)}</div>
             </div>
             <div>
               <div class="label">Monthly Fee</div>
@@ -165,7 +169,7 @@ router.get('/receipt/:studentId', protect, requireActiveSubscription, async (req
       </html>
     `;
     res.setHeader('Content-Type', 'text/html');
-    res.setHeader('Content-Disposition', `attachment; filename=fee-statement-${student.name.replace(/\s+/g, '-').toLowerCase()}.html`);
+    res.setHeader('Content-Disposition', `attachment; filename=fee-statement-${fileSafeName(student.name)}.html`);
     res.send(receiptHTML);
   } catch (error) {
     console.error('Receipt generation error:', error);
@@ -173,7 +177,7 @@ router.get('/receipt/:studentId', protect, requireActiveSubscription, async (req
   }
 });
 
-router.get('/receipt/month/:feeId', protect, requireActiveSubscription, async (req, res) => {
+router.get('/receipt/month/:feeId', protect, requireSchoolAccess, async (req, res) => {
   try {
     const fee = await FeeHistory.findById(req.params.feeId)
       .populate('student')
@@ -218,18 +222,18 @@ router.get('/receipt/month/:feeId', protect, requireActiveSubscription, async (r
       <body>
         <div class="receipt">
           <div class="header">
-            ${logoDataUri ? `<img src="${logoDataUri}" style="height: 60px; margin-bottom: 10px;" />` : ''}
-            <h1>${school.schoolName || 'School Name'}</h1>
-            <p>${school.address || ''} | ${school.phone || ''}</p>
+            ${logoDataUri ? `<img src="${escapeHtml(logoDataUri)}" style="height: 60px; margin-bottom: 10px;" />` : ''}
+            <h1>${escapeHtml(school.schoolName || 'School Name')}</h1>
+            <p>${escapeHtml(school.address)} | ${escapeHtml(school.phone)}</p>
           </div>
           <div class="receipt-no">
-            <span>Receipt #${fee.receiptNumber || 'N/A'}</span>
+            <span>Receipt #${escapeHtml(fee.receiptNumber || 'N/A')}</span>
           </div>
           <table>
-            <tr><td class="label">Student Name</td><td>${student.name}</td></tr>
-            <tr><td class="label">Father Name</td><td>${student.fatherName}</td></tr>
-            <tr><td class="label">Class / Section</td><td>${student.class} - ${student.section}</td></tr>
-            <tr><td class="label">Month</td><td>${fee.month} ${fee.year}</td></tr>
+            <tr><td class="label">Student Name</td><td>${escapeHtml(student.name)}</td></tr>
+            <tr><td class="label">Father Name</td><td>${escapeHtml(student.fatherName)}</td></tr>
+            <tr><td class="label">Class / Section</td><td>${escapeHtml(student.class)} - ${escapeHtml(student.section)}</td></tr>
+            <tr><td class="label">Month</td><td>${escapeHtml(fee.month)} ${fee.year}</td></tr>
             <tr><td class="label">Monthly Fee</td><td>PKR ${(fee.monthlyFee || 0).toLocaleString()}</td></tr>
             <tr><td class="label">Paid Amount</td><td>PKR ${(fee.paidAmount || 0).toLocaleString()}</td></tr>
             <tr><td class="label">Remaining Amount</td><td>PKR ${(fee.remainingAmount || 0).toLocaleString()}</td></tr>
@@ -237,7 +241,7 @@ router.get('/receipt/month/:feeId', protect, requireActiveSubscription, async (r
           </table>
           <div class="status">
             <span class="${fee.paymentStatus === 'Paid' ? 'paid' : fee.paymentStatus === 'Partially Paid' ? 'partial' : 'unpaid'}">
-              ${fee.paymentStatus}
+              ${escapeHtml(fee.paymentStatus)}
             </span>
           </div>
           <div class="date-info">
@@ -253,7 +257,7 @@ router.get('/receipt/month/:feeId', protect, requireActiveSubscription, async (r
       </html>
     `;
     res.setHeader('Content-Type', 'text/html');
-    res.setHeader('Content-Disposition', `attachment; filename=receipt-${fee.receiptNumber || fee._id}.html`);
+    res.setHeader('Content-Disposition', `attachment; filename=receipt-${fileSafeName(fee.receiptNumber || fee._id)}.html`);
     res.send(receiptHTML);
   } catch (error) {
     console.error('Receipt generation error:', error);
@@ -262,7 +266,7 @@ router.get('/receipt/month/:feeId', protect, requireActiveSubscription, async (r
 });
 
 // Teacher Salary Statement
-router.get('/salary/receipt/:teacherId', protect, requireActiveSubscription, async (req, res) => {
+router.get('/salary/receipt/:teacherId', protect, requireSchoolAccess, async (req, res) => {
   try {
     const teacher = await Teacher.findById(req.params.teacherId);
     if (!teacher) return res.status(404).json({ message: 'Teacher not found' });
@@ -271,7 +275,7 @@ router.get('/salary/receipt/:teacherId', protect, requireActiveSubscription, asy
     }
     const school = await School.findById(teacher.school);
     const logoDataUri = getLogoDataUri(school?.logo);
-    const salaryHistory = await SalaryHistory.find({ teacher: req.params.teacherId }).sort({ year: 1, monthIndex: 1 });
+    const salaryHistory = await SalaryHistory.find({ school: teacher.school, teacher: req.params.teacherId }).sort({ year: 1, monthIndex: 1 });
     const totalPaid = salaryHistory.reduce((sum, f) => sum + (f.paidAmount || 0), 0);
     const totalDue = salaryHistory.reduce((sum, f) => sum + (f.remainingAmount || 0), 0);
     const now = new Date();
@@ -279,7 +283,7 @@ router.get('/salary/receipt/:teacherId', protect, requireActiveSubscription, asy
     const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
     const historyRows = salaryHistory.map(f => `
       <tr>
-        <td style="padding: 8px; border-bottom: 1px solid #eee;">${f.month} ${f.year}</td>
+        <td style="padding: 8px; border-bottom: 1px solid #eee;">${escapeHtml(f.month)} ${f.year}</td>
         <td style="padding: 8px; border-bottom: 1px solid #eee; text-align: center;">PKR ${(f.monthlySalary || 0).toLocaleString()}</td>
         <td style="padding: 8px; border-bottom: 1px solid #eee; text-align: center;">PKR ${(f.paidAmount || 0).toLocaleString()}</td>
         <td style="padding: 8px; border-bottom: 1px solid #eee; text-align: center;">PKR ${(f.remainingAmount || 0).toLocaleString()}</td>
@@ -288,7 +292,7 @@ router.get('/salary/receipt/:teacherId', protect, requireActiveSubscription, asy
             f.paymentStatus === 'Paid' ? 'background: #22c55e20; color: #22c55e;' :
             f.paymentStatus === 'Partially Paid' ? 'background: #f59e0b20; color: #f59e0b;' :
             'background: #ef444420; color: #ef4444;'
-          }">${f.paymentStatus}</span>
+          }">${escapeHtml(f.paymentStatus)}</span>
         </td>
         <td style="padding: 8px; border-bottom: 1px solid #eee; text-align: center; font-size: 11px;">${f.paymentDate ? new Date(f.paymentDate).toLocaleDateString() : '-'}</td>
       </tr>
@@ -298,7 +302,7 @@ router.get('/salary/receipt/:teacherId', protect, requireActiveSubscription, asy
       <html>
       <head>
         <meta charset="UTF-8">
-        <title>Teacher Salary Statement - ${teacher.name}</title>
+        <title>Teacher Salary Statement - ${escapeHtml(teacher.name)}</title>
         <style>
           body { font-family: Arial, sans-serif; margin: 30px; color: #333; }
           .receipt { max-width: 850px; margin: auto; border: 2px solid #5e17eb; border-radius: 16px; padding: 40px; }
@@ -331,9 +335,9 @@ router.get('/salary/receipt/:teacherId', protect, requireActiveSubscription, asy
       <body>
         <div class="receipt">
           <div class="header">
-            ${logoDataUri ? `<img src="${logoDataUri}" style="height: 60px; margin-bottom: 10px;" />` : ''}
-            <h1>${school ? school.schoolName : 'School Name'}</h1>
-            <p>${school ? school.address || '' : ''} ${school && school.phone ? '| ' + school.phone : ''}</p>
+            ${logoDataUri ? `<img src="${escapeHtml(logoDataUri)}" style="height: 60px; margin-bottom: 10px;" />` : ''}
+            <h1>${school ? escapeHtml(school.schoolName) : 'School Name'}</h1>
+            <p>${school ? escapeHtml(school.address) : ''} ${school && school.phone ? '| ' + escapeHtml(school.phone) : ''}</p>
           </div>
           <div class="receipt-no">
             <span>Statement Generated: ${days[now.getDay()]}, ${now.getDate()} ${months[now.getMonth()]} ${now.getFullYear()}</span>
@@ -341,15 +345,15 @@ router.get('/salary/receipt/:teacherId', protect, requireActiveSubscription, asy
           <div class="teacher-info">
             <div>
               <div class="label">Teacher Name</div>
-              <div class="value">${teacher.name}</div>
+              <div class="value">${escapeHtml(teacher.name)}</div>
             </div>
             <div>
               <div class="label">Phone Number</div>
-              <div class="value">${teacher.phone}</div>
+              <div class="value">${escapeHtml(teacher.phone)}</div>
             </div>
             <div>
               <div class="label">Subjects</div>
-              <div class="value">${(teacher.subjects || []).join(', ')}</div>
+              <div class="value">${escapeHtml((teacher.subjects || []).join(', '))}</div>
             </div>
             <div>
               <div class="label">Monthly Salary</div>
@@ -401,7 +405,7 @@ router.get('/salary/receipt/:teacherId', protect, requireActiveSubscription, asy
       </html>
     `;
     res.setHeader('Content-Type', 'text/html');
-    res.setHeader('Content-Disposition', `attachment; filename=salary-statement-${teacher.name.replace(/\s+/g, '-').toLowerCase()}.html`);
+    res.setHeader('Content-Disposition', `attachment; filename=salary-statement-${fileSafeName(teacher.name)}.html`);
     res.send(receiptHTML);
   } catch (error) {
     console.error('Receipt generation error:', error);
@@ -410,7 +414,7 @@ router.get('/salary/receipt/:teacherId', protect, requireActiveSubscription, asy
 });
 
 // Single Month Salary Receipt
-router.get('/salary/receipt/month/:salaryId', protect, requireActiveSubscription, async (req, res) => {
+router.get('/salary/receipt/month/:salaryId', protect, requireSchoolAccess, async (req, res) => {
   try {
     const salary = await SalaryHistory.findById(req.params.salaryId)
       .populate('teacher')
@@ -455,18 +459,18 @@ router.get('/salary/receipt/month/:salaryId', protect, requireActiveSubscription
       <body>
         <div class="receipt">
           <div class="header">
-            ${logoDataUri ? `<img src="${logoDataUri}" style="height: 60px; margin-bottom: 10px;" />` : ''}
-            <h1>${school.schoolName || 'School Name'}</h1>
-            <p>${school.address || ''} | ${school.phone || ''}</p>
+            ${logoDataUri ? `<img src="${escapeHtml(logoDataUri)}" style="height: 60px; margin-bottom: 10px;" />` : ''}
+            <h1>${escapeHtml(school.schoolName || 'School Name')}</h1>
+            <p>${escapeHtml(school.address)} | ${escapeHtml(school.phone)}</p>
           </div>
           <div class="receipt-no">
-            <span>Receipt #${salary.receiptNumber || 'N/A'}</span>
+            <span>Receipt #${escapeHtml(salary.receiptNumber || 'N/A')}</span>
           </div>
           <table>
-            <tr><td class="label">Teacher Name</td><td>${teacher.name}</td></tr>
-            <tr><td class="label">Phone Number</td><td>${teacher.phone}</td></tr>
-            <tr><td class="label">Subjects</td><td>${(teacher.subjects || []).join(', ')}</td></tr>
-            <tr><td class="label">Month</td><td>${salary.month} ${salary.year}</td></tr>
+            <tr><td class="label">Teacher Name</td><td>${escapeHtml(teacher.name)}</td></tr>
+            <tr><td class="label">Phone Number</td><td>${escapeHtml(teacher.phone)}</td></tr>
+            <tr><td class="label">Subjects</td><td>${escapeHtml((teacher.subjects || []).join(', '))}</td></tr>
+            <tr><td class="label">Month</td><td>${escapeHtml(salary.month)} ${salary.year}</td></tr>
             <tr><td class="label">Monthly Salary</td><td>PKR ${(salary.monthlySalary || 0).toLocaleString()}</td></tr>
             <tr><td class="label">Paid Amount</td><td>PKR ${(salary.paidAmount || 0).toLocaleString()}</td></tr>
             <tr><td class="label">Remaining Amount</td><td>PKR ${(salary.remainingAmount || 0).toLocaleString()}</td></tr>
@@ -474,7 +478,7 @@ router.get('/salary/receipt/month/:salaryId', protect, requireActiveSubscription
           </table>
           <div class="status">
             <span class="${salary.paymentStatus === 'Paid' ? 'paid' : salary.paymentStatus === 'Partially Paid' ? 'partial' : 'unpaid'}">
-              ${salary.paymentStatus}
+              ${escapeHtml(salary.paymentStatus)}
             </span>
           </div>
           <div class="date-info">
@@ -490,7 +494,7 @@ router.get('/salary/receipt/month/:salaryId', protect, requireActiveSubscription
       </html>
     `;
     res.setHeader('Content-Type', 'text/html');
-    res.setHeader('Content-Disposition', `attachment; filename=salary-receipt-${salary.receiptNumber || salary._id}.html`);
+    res.setHeader('Content-Disposition', `attachment; filename=salary-receipt-${fileSafeName(salary.receiptNumber || salary._id)}.html`);
     res.send(receiptHTML);
   } catch (error) {
     console.error('Receipt generation error:', error);

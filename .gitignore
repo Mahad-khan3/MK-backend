@@ -6,3 +6,6 @@ uploads/
 *.log
 npm-debug.log*
 test-output.txt
+
+.vercel
+.env*

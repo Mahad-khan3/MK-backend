@@ -1,131 +1,206 @@
 const express = require('express');
 const router = express.Router();
-const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
-const School = require('../models/School');
-const Subscription = require('../models/Subscription');
-const Payment = require('../models/Payment');
-const sendEmail = require('../utils/sendEmail');
 const bcrypt = require('bcryptjs');
+const mongoose = require('mongoose');
+const School = require('../models/School');
+const User = require('../models/User');
+const Student = require('../models/Student');
+const sendEmail = require('../utils/sendEmail');
+const { createRateLimiter } = require('../utils/rateLimit');
+const { accountInConfiguredSchool } = require('../utils/singleSchool');
+const { ensureSchoolIdentity } = require('../utils/schoolIdentity');
+const {
+  clearRefreshCookie,
+  readRefreshCookie,
+  setRefreshCookie,
+  signAccessToken,
+  verifyRefreshToken,
+} = require('../utils/authTokens');
+const { protect, invalidateSchoolCache } = require('../middleware/auth');
 
-// Subscription plans configuration
-const PLANS = {
-  basic: { price: 6000, durationMonths: 1, name: 'Basic Plan' },
-  advanced: { price: 30000, durationMonths: 6, name: 'Advanced Plan' },
-  premium: { price: 68000, durationMonths: 12, name: 'Premium Plan' }
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+const loginIdentifier = (req) => req.body?.identifier || req.body?.username || req.body?.email || req.body?.userId;
+const loginLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  keyPrefix: 'login',
+  keyFrom: (req) => loginIdentifier(req),
+  message: 'Too many login attempts. Please try again after 15 minutes.',
+});
+const otpRequestLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 1,
+  keyPrefix: 'otp-request',
+  keyFrom: (req) => req.body?.email || req.body?.identifier,
+  message: 'Please wait before requesting another OTP',
+});
+const otpVerifyLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  keyPrefix: 'otp-verify',
+  keyFrom: (req) => req.body?.email || req.body?.identifier,
+  message: 'Too many OTP attempts. Please request a new OTP.',
+});
+const passwordResetLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  keyPrefix: 'password-reset',
+  keyFrom: (req) => req.body?.email || req.body?.identifier,
+  message: 'Too many password reset attempts. Please try again later.',
+});
+
+const normalizeIdentifier = (value) => String(value || '').toLowerCase().trim().replace(/\s+/g, ' ');
+
+const escapeRegex = (value) => String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const isValidObjectId = (value) => mongoose.Types.ObjectId.isValid(String(value || ''));
+
+const isAccountActive = (account, accountType) => {
+  if (accountType === 'user') return account.status === 'active';
+  return !['suspended', 'expired'].includes(String(account.status || '').toLowerCase());
 };
 
-// Helper to generate JWT and school response
-const generateAuthResponse = (school, subscription = null) => {
-  const token = jwt.sign(
-    { id: school._id, role: 'school' },
-    process.env.JWT_SECRET,
-    { expiresIn: '30d' }
-  );
-  
-  const now = new Date();
-  let remainingTime = 0;
-  let currentStatus = school.status;
-  
-  if (subscription) {
-    if (subscription.plan === 'trial') {
-      remainingTime = Math.max(0, subscription.trialEndDate - now);
-    } else {
-      remainingTime = subscription.subscriptionEndDate ? Math.max(0, subscription.subscriptionEndDate - now) : 0;
-    }
+const hashOtp = (otp) => bcrypt.hash(String(otp), 8);
+const verifyOtpHash = async (stored, otp) => {
+  if (!stored) return false;
+  if (/^\$2[aby]\$/.test(String(stored))) return bcrypt.compare(String(otp), String(stored));
+  return String(stored) === String(otp);
+};
+const hashResetToken = (token) => crypto.createHash('sha256').update(String(token)).digest('hex');
+const generateResetToken = () => crypto.randomBytes(32).toString('hex');
+
+const findAccountByEmail = async (email) => {
+  const school = await School.findOne({ email });
+  if (school) return { account: school, accountType: 'school' };
+  const user = await User.findOne({ email });
+  if (user) return { account: user, accountType: 'user' };
+  return null;
+};
+
+const findAccountByIdentifier = async (identifier) => {
+  const school = await School.findOne({ username: identifier });
+  if (school) return { account: school, accountType: 'school' };
+
+  const user = await User.findOne({ username: identifier });
+  if (user) return { account: user, accountType: 'user' };
+
+  const schoolQuery = [
+    { email: identifier },
+    { schoolName: { $regex: `^${escapeRegex(identifier)}$`, $options: 'i' } },
+  ];
+  if (isValidObjectId(identifier)) schoolQuery.push({ _id: identifier });
+  const schoolByAlternateId = await School.findOne({ $or: schoolQuery });
+  if (schoolByAlternateId) return { account: schoolByAlternateId, accountType: 'school' };
+
+  const userQuery = [{ email: identifier }, { userId: identifier }];
+  if (isValidObjectId(identifier)) {
+    userQuery.push({ _id: identifier }, { linkedId: identifier });
   }
-  
+  const userByAlternateId = await User.findOne({ $or: userQuery });
+  if (userByAlternateId) return { account: userByAlternateId, accountType: 'user' };
+
+  return null;
+};
+
+const buildLinkedProfile = async (user) => {
+  if (!user.linkedId || !user.linkedModel) return null;
+  if (user.linkedModel === 'Student') {
+    return Student.findById(user.linkedId).select('name fatherName studentId rollNumber admissionNumber class section photo monthlyFee status');
+  }
+  if (user.linkedModel === 'Employee') {
+    return mongoose.model('Employee').findById(user.linkedId).select('name employeeId designation department salary status');
+  }
+  return null;
+};
+
+const buildSchoolSummary = (school) => ({
+  id: school._id,
+  schoolName: school.schoolName || '',
+  adminName: school.adminName || '',
+  accountName: school.accountName || school.username || '',
+  username: school.username || '',
+  email: school.email || '',
+  phone: school.phone || '',
+  address: school.address || '',
+  logo: school.logo || '',
+  profilePicture: school.profilePicture || '',
+  role: school.role || 'school_admin',
+  isPrimaryAdmin: school.isPrimaryAdmin !== false,
+  status: school.status,
+  signUpDate: school.signUpDate,
+  signUpTime: school.signUpTime,
+  lastLoginDate: school.lastLoginDate,
+  lastLoginTime: school.lastLoginTime,
+});
+
+const generateAuthResponse = async (account, accountType) => {
+  const role = accountType === 'school' ? 'school_admin' : account.role;
+  const token = signAccessToken(account, accountType);
+
+  let school = null;
+  if (accountType === 'school') {
+    school = account;
+  } else if (account.school) {
+    school = await School.findById(account.school).select('schoolName adminName username email phone address logo role status signUpDate signUpTime lastLoginDate lastLoginTime');
+  }
+
   return {
     token,
-    role: 'school',
-    school: {
-      id: school._id,
-      schoolName: school.schoolName || '',
-      adminName: school.adminName || '',
-      username: school.username || '',
-      email: school.email,
-      phone: school.phone || '',
-      address: school.address || '',
-      logo: school.logo || '',
-      status: currentStatus,
-      signUpDate: school.signUpDate,
-      signUpTime: school.signUpTime,
-      lastLoginDate: school.lastLoginDate,
-      lastLoginTime: school.lastLoginTime
+    role,
+    accountType,
+    account: {
+      id: account._id,
+      name: accountType === 'school' ? account.adminName || account.schoolName : account.name,
+      username: account.username || '',
+      email: account.email || '',
+      phone: account.phone || '',
+      role,
+      status: account.status,
+      mustChangePassword: Boolean(account.mustChangePassword),
+      passwordChangedAt: account.passwordChangedAt,
+      lastLoginDate: account.lastLoginDate,
+      lastLoginTime: account.lastLoginTime,
     },
-    subscription: subscription ? {
-      plan: subscription.plan,
-      isActive: currentStatus === 'active' || currentStatus === 'trial',
-      status: currentStatus,
-      trialStartDate: subscription.trialStartDate,
-      trialEndDate: subscription.trialEndDate,
-      subscriptionStartDate: subscription.subscriptionStartDate,
-      subscriptionEndDate: subscription.subscriptionEndDate,
-      remainingTime: remainingTime
-    } : null
+    school: school ? buildSchoolSummary(school) : null,
+    profile: accountType === 'user' ? await buildLinkedProfile(account) : null,
   };
 };
 
-// Helper to ensure school has a subscription
-const ensureSubscription = async (schoolId) => {
-  let subscription = await Subscription.findOne({ school: schoolId });
-  if (!subscription) {
-    const now = new Date();
-    const trialEnd = new Date(now);
-    trialEnd.setDate(trialEnd.getDate() + 3);
-    
-    subscription = await Subscription.create({
-      school: schoolId,
-      plan: 'trial',
-      trialStartDate: now,
-      trialEndDate: trialEnd
-    });
-    await School.findByIdAndUpdate(schoolId, { subscription: subscription._id });
-  }
-  return subscription;
-};
+const primaryAdminExists = async () => (await School.countDocuments()) > 0;
 
-// Simulated Google auth (works without real Google credentials)
-router.post('/google-simulate', async (req, res) => {
+const emailStatus = () => Boolean(process.env.EMAIL_WEBHOOK_URL && process.env.EMAIL_WEBHOOK_URL !== 'YOUR_WEBHOOK_URL');
+
+router.get('/setup-status', async (req, res) => {
   try {
-    const { email, name } = req.body;
-    if (!email) {
-      return res.status(400).json({ message: 'Email is required' });
-    }
-
-    let school = await School.findOne({ email });
-
-    if (!school) {
-      const now = new Date();
-      school = await School.create({
-        email,
-        schoolName: name ? `${name}'s School` : email.split('@')[0] + "'s School",
-        adminName: name || email.split('@')[0],
-        isVerified: true,
-        signUpDate: now,
-        signUpTime: now,
-        lastLoginDate: now,
-        lastLoginTime: now,
-        status: 'trial'
-      });
-      await ensureSubscription(school._id);
-    } else {
-      const now = new Date();
-      school.lastLoginDate = now;
-      school.lastLoginTime = now;
-      await school.save();
-    }
-
-    const subscription = await ensureSubscription(school._id);
-    const response = generateAuthResponse(school, subscription);
-    res.json(response);
+    const exists = await primaryAdminExists();
+    res.json({
+      setupRequired: !exists,
+      registrationEnabled: false,
+      primaryAdminExists: exists,
+      singleSchool: true,
+    });
   } catch (error) {
-    console.error('Google simulate error:', error);
+    console.error('Setup status error:', error);
     res.status(500).json({ message: 'Server error' });
   }
 });
 
-// Real Google OAuth Routes - only if credentials are properly configured
+router.get('/email-status', (req, res) => {
+  res.json({ configured: emailStatus() });
+});
+
+router.post('/register', (req, res) => {
+  res.status(403).json({
+    message: 'Registration is disabled. This installation supports one school; accounts are created by the School Admin.',
+  });
+});
+
+router.post('/google-simulate', (req, res) => {
+  res.status(403).json({ message: 'Simulated sign-in is disabled in single-school installations' });
+});
+
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
 const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || '';
 const hasGoogleCredentials = GOOGLE_CLIENT_ID !== 'your_google_client_id' &&
@@ -138,280 +213,73 @@ if (hasGoogleCredentials) {
     const passport = require('passport');
 
     router.get('/google', passport.authenticate('google', {
-      scope: ['profile', 'email']
+      scope: ['profile', 'email'],
     }));
 
     router.get('/google/callback',
       passport.authenticate('google', { session: false }),
       async (req, res) => {
         try {
-          if (!req.user) {
-            return res.redirect(`${process.env.CLIENT_URL}/login?error=auth_failed`);
+          if (!req.user || !(await accountInConfiguredSchool(req.user, 'school'))) {
+            return res.redirect(`${process.env.CLIENT_URL}/login?error=not_registered`);
           }
-          await ensureSubscription(req.user._id);
-          const subscription = await Subscription.findOne({ school: req.user._id });
-          const token = jwt.sign(
-            { id: req.user._id, role: 'school' },
-            process.env.JWT_SECRET,
-            { expiresIn: '30d' }
-          );
-          
           const now = new Date();
           req.user.lastLoginDate = now;
           req.user.lastLoginTime = now;
           await req.user.save();
-          
-          res.redirect(`${process.env.CLIENT_URL}/auth/callback?token=${token}&role=school`);
+          const token = signAccessToken(req.user, 'school');
+          setRefreshCookie(res, req.user, 'school');
+          res.redirect(`${process.env.CLIENT_URL}/auth/callback?token=${token}&role=school_admin&accountType=school`);
         } catch (error) {
           console.error(error);
           res.redirect(`${process.env.CLIENT_URL}/login?error=server_error`);
         }
       }
     );
-    console.log('Google OAuth routes registered');
-  } catch (e) {
-    console.log('Google OAuth routes not available:', e.message);
+  } catch (error) {
+    console.log('Google OAuth routes not available:', error.message);
   }
 } else {
-  console.log('Google OAuth not configured - using simulated Google auth.');
+  router.get('/google', (req, res) => {
+    res.redirect(`${process.env.CLIENT_URL}/login?error=Google OAuth is not configured. Use email login.`);
+  });
 }
-
-// Fallback routes in case someone navigates to Google OAuth URLs directly
-router.get('/google', (req, res) => {
-  res.redirect(`${process.env.CLIENT_URL}/login?error=Google OAuth is not configured. Use email login or the simulated Google sign-in.`);
-});
-
-router.get('/google/callback', (req, res) => {
-  res.redirect(`${process.env.CLIENT_URL}/login?error=Google OAuth is not configured.`);
-});
 
 router.get('/google/status', (req, res) => {
   res.json({ available: true, simulated: !hasGoogleCredentials });
 });
 
-const otpRateLimit = new Map();
-
-// Simple signup: creates an admin/school account immediately (no email/OTP verification).
-router.post('/register', async (req, res) => {
+router.post('/login', loginLimiter, async (req, res) => {
   try {
-    const { username, email, password, schoolName, phone, adminName } = req.body;
-
-    // The signup form sends a username; email stays supported for backwards compatibility.
-    const uname = (username || email || '').toLowerCase().trim();
-
-    if (!uname || !password) {
-      return res.status(400).json({ message: 'Username and password are required' });
-    }
-
-    if (uname.length < 3) {
-      return res.status(400).json({ message: 'Username must be at least 3 characters' });
-    }
-
-    if (/\s/.test(uname)) {
-      return res.status(400).json({ message: 'Username cannot contain spaces' });
-    }
-
-    if (password.length < 4) {
-      return res.status(400).json({ message: 'Password must be at least 4 characters' });
-    }
-
-    const schoolExists = await School.findOne({
-      $or: [{ username: uname }, { email: uname }],
-    });
-    if (schoolExists) {
-      return res.status(400).json({ message: 'This username is already taken. Please choose another or login.' });
-    }
-
-    // Store a real email if the username is one, otherwise generate a local one.
-    const mail = uname.includes('@')
-      ? uname
-      : `${uname.replace(/[^a-z0-9._-]/g, '')}@school.local`;
-
-    const now = new Date();
-    const school = await School.create({
-      username: uname,
-      schoolName: schoolName || uname.split('@')[0] + "'s School",
-      adminName: adminName || uname.split('@')[0],
-      email: mail,
-      password,
-      phone: phone || '',
-      isVerified: true,
-      signUpDate: now,
-      signUpTime: now,
-      lastLoginDate: now,
-      lastLoginTime: now,
-      status: 'trial'
-    });
-
-    await ensureSubscription(school._id);
-
-    res.status(201).json({
-      message: 'Account created successfully. Please login with your username and password.',
-      username: school.username,
-    });
-  } catch (error) {
-    console.error('Registration error:', error);
-    if (error.code === 11000) {
-      return res.status(400).json({ message: 'This username is already taken. Please choose another.' });
-    }
-    res.status(500).json({ message: 'Server error during registration' });
-  }
-});
-
-router.post('/verify-registration', async (req, res) => {
-  try {
-    const { email, otp } = req.body;
-    if (!email || !otp) {
-      return res.status(400).json({ message: 'Email and OTP are required' });
-    }
-
-    if (!/^\d{6}$/.test(otp)) {
-      return res.status(400).json({ message: 'OTP must be a 6-digit number' });
-    }
-
-    const school = await School.findOne({ email: email.toLowerCase() });
-    if (!school) {
-      return res.status(404).json({ message: 'No account found with this email' });
-    }
-
-    if (school.isVerified) {
-      return res.status(400).json({ message: 'Email is already verified. Please login.' });
-    }
-
-    if (!school.otp || !school.otpExpiry) {
-      return res.status(400).json({ message: 'No OTP found. Please register again.' });
-    }
-
-    if (Date.now() > school.otpExpiry) {
-      school.otp = undefined;
-      school.otpExpiry = undefined;
-      await school.save();
-      return res.status(400).json({ message: 'OTP has expired. Please register again.' });
-    }
-
-    if (school.otp !== otp) {
-      return res.status(400).json({ message: 'Invalid OTP. Please try again.' });
-    }
-
-    school.isVerified = true;
-    school.otp = undefined;
-    school.otpExpiry = undefined;
-    await school.save();
-
-    const subscription = await ensureSubscription(school._id);
-    const fullSchool = await School.findById(school._id);
-    const response = generateAuthResponse(fullSchool, subscription);
-
-    res.status(200).json({
-      message: 'Email verified successfully!',
-      ...response,
-    });
-  } catch (error) {
-    console.error('Verify registration error:', error);
-    res.status(500).json({ message: 'Server error' });
-  }
-});
-
-router.post('/resend-registration-otp', async (req, res) => {
-  try {
-    const { email } = req.body;
-    if (!email) {
-      return res.status(400).json({ message: 'Email is required' });
-    }
-
-    const school = await School.findOne({ email: email.toLowerCase() });
-    if (!school) {
-      return res.status(404).json({ message: 'No account found with this email' });
-    }
-
-    if (school.isVerified) {
-      return res.status(400).json({ message: 'Email is already verified. Please login.' });
-    }
-
-    const rateKey = `otp_${email}`;
-    const lastRequest = otpRateLimit.get(rateKey);
-    if (lastRequest && Date.now() - lastRequest < 60000) {
-      const waitSec = Math.ceil((60000 - (Date.now() - lastRequest)) / 1000);
-      return res.status(429).json({ message: `Please wait ${waitSec}s before requesting again` });
-    }
-    otpRateLimit.set(rateKey, Date.now());
-
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    school.otp = otp;
-    school.otpExpiry = Date.now() + 5 * 60 * 1000;
-    await school.save();
-
-    const message = `
-      <div style="font-family: Arial, sans-serif; max-width: 500px; margin: 0 auto; padding: 30px; background: #0f0f15; border-radius: 16px; border: 1px solid #1e1b4b;">
-        <h2 style="color: #fff; text-align: center; margin-bottom: 20px;">Verify Your Email</h2>
-        <p style="color: #e2e8f0; font-size: 16px;">Your new verification OTP is:</p>
-        <div style="background: #1e1b4b; border-radius: 12px; padding: 20px; text-align: center; margin: 20px 0;">
-          <span style="color: #5e17eb; font-size: 36px; font-weight: bold; letter-spacing: 8px;">${otp}</span>
-        </div>
-        <p style="color: #94a3b8; font-size: 14px;">This OTP will expire in <strong style="color: #e2e8f0;">5 minutes</strong>.</p>
-      </div>
-    `;
-
-    try {
-      await sendEmail({
-        email: school.email,
-        subject: 'SchoolCRM - Verify Your Email',
-        message
-      });
-    } catch (error) {
-      console.error('Resend verification email error:', error);
-    }
-
-    console.log(`\n[RESEND OTP] ${school.email} => ${otp}\n`);
-
-    res.status(200).json({
-      message: 'OTP resent to your email',
-      ...(process.env.NODE_ENV === 'development' && { otp }),
-    });
-  } catch (error) {
-    console.error('Resend registration OTP error:', error);
-    res.status(500).json({ message: 'Server error' });
-  }
-});
-
-router.post('/login', async (req, res) => {
-  try {
-    const { email, username, password } = req.body;
-    const identifier = (username || email || '').toLowerCase().trim();
+    const identifier = normalizeIdentifier(loginIdentifier(req));
+    const { password } = req.body;
 
     if (!identifier || !password) {
-      return res.status(400).json({ message: 'Username and password are required' });
+      return res.status(400).json({ message: 'School name / Username / User ID and password are required' });
     }
 
-    // Super admin login
-    if (identifier === (process.env.SUPER_ADMIN_EMAIL || '').toLowerCase() && password === process.env.SUPER_ADMIN_PASSWORD) {
-      const token = jwt.sign({ role: 'superadmin', id: 'superadmin' }, process.env.JWT_SECRET, { expiresIn: '30d' });
-      return res.json({ token, role: 'superadmin' });
+    const found = await findAccountByIdentifier(identifier);
+    if (!found || !found.account.password || !(await found.account.matchPassword(password))) {
+      return res.status(401).json({ message: 'Invalid credentials' });
+    }
+    if (!isAccountActive(found.account, found.accountType)) {
+      return res.status(403).json({ message: 'This account is not active. Contact the school admin.' });
+    }
+    if (!(await accountInConfiguredSchool(found.account, found.accountType))) {
+      return res.status(401).json({ message: 'Invalid credentials' });
     }
 
-    const school = await School.findOne({
-      $or: [{ username: identifier }, { email: identifier }],
-    });
-    if (!school) {
-      return res.status(401).json({ message: 'No account found with this username. Please sign up first.' });
-    }
-
-    if (!school.password) {
-      return res.status(401).json({ message: 'This account has no password set. Please contact the administrator.' });
-    }
-
-    if (!(await school.matchPassword(password))) {
-      return res.status(401).json({ message: 'Invalid password. Please try again.' });
-    }
-
-    // Update last login time
+    const identityChanged = found.accountType === 'school'
+      ? await ensureSchoolIdentity(found.account)
+      : false;
     const now = new Date();
-    school.lastLoginDate = now;
-    school.lastLoginTime = now;
-    await school.save();
+    found.account.lastLoginDate = now;
+    found.account.lastLoginTime = now;
+    await found.account.save();
+    if (found.accountType === 'school') invalidateSchoolCache(found.account._id);
 
-    // No trial / subscription gating: every account gets full portal access.
-    const response = generateAuthResponse(school, null);
+    const response = await generateAuthResponse(found.account, found.accountType);
+    setRefreshCookie(res, found.account, found.accountType);
     res.json(response);
   } catch (error) {
     console.error('Login error:', error);
@@ -419,35 +287,74 @@ router.post('/login', async (req, res) => {
   }
 });
 
-router.post('/forgot-password', async (req, res) => {
+router.post('/refresh', async (req, res) => {
   try {
-    const { email } = req.body;
-    if (!email) {
-      return res.status(400).json({ message: 'Email is required' });
+    const token = readRefreshCookie(req);
+    if (!token) return res.status(401).json({ message: 'No refresh session' });
+
+    const payload = verifyRefreshToken(token);
+    const Model = payload.accountType === 'school' ? School : User;
+    const account = await Model.findById(payload.id).select('-password');
+    if (!account
+      || !isAccountActive(account, payload.accountType)
+      || Number(payload.tokenVersion || 0) !== Number(account.tokenVersion || 0)
+      || !(await accountInConfiguredSchool(account, payload.accountType))) {
+      return res.status(401).json({ message: 'Refresh session is no longer valid' });
     }
 
-    const school = await School.findOne({ email });
-    if (!school) {
-      return res.status(404).json({ message: 'No account found with this email' });
+    if (payload.accountType === 'school' && await ensureSchoolIdentity(account)) {
+      invalidateSchoolCache(account._id);
     }
 
-    const rateKey = `otp_${email}`;
-    const lastRequest = otpRateLimit.get(rateKey);
-    if (lastRequest && Date.now() - lastRequest < 60000) {
-      const waitSec = Math.ceil((60000 - (Date.now() - lastRequest)) / 1000);
-      return res.status(429).json({ message: `Please wait ${waitSec}s before requesting again` });
+    const response = await generateAuthResponse(account, payload.accountType);
+    setRefreshCookie(res, account, payload.accountType);
+    res.json(response);
+  } catch (error) {
+    console.error('Refresh error:', error.message);
+    res.status(401).json({ message: 'Refresh session is no longer valid' });
+  }
+});
+
+router.post('/logout', protect, async (req, res) => {
+  try {
+    req.account.tokenVersion = Number(req.account.tokenVersion || 0) + 1;
+    await req.account.save();
+    if (req.accountType === 'school') invalidateSchoolCache(req.account._id);
+    clearRefreshCookie(res);
+    res.json({ message: 'Logged out successfully' });
+  } catch (error) {
+    console.error('Logout error:', error);
+    res.status(500).json({ message: 'Server error during logout' });
+  }
+});
+
+router.post('/forgot-password', otpRequestLimiter, async (req, res) => {
+  try {
+    const email = normalizeIdentifier(req.body.email || req.body.identifier);
+    if (!EMAIL_RE.test(email)) {
+      return res.status(400).json({ message: 'Enter a valid email address' });
     }
-    otpRateLimit.set(rateKey, Date.now());
 
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    school.otp = otp;
-    school.otpExpiry = Date.now() + 5 * 60 * 1000;
-    await school.save();
+    const found = await findAccountByEmail(email);
+    if (!found || !(await accountInConfiguredSchool(found.account, found.accountType))) {
+      return res.json({ message: 'If the email is registered, an OTP has been sent', emailConfigured: emailStatus() });
+    }
 
+    const otp = crypto.randomInt(0, 1000000).toString().padStart(6, '0');
+    found.account.otp = await hashOtp(otp);
+    found.account.otpExpiry = Date.now() + 5 * 60 * 1000;
+    found.account.otpAttempts = 0;
+    found.account.resetPasswordToken = undefined;
+    found.account.resetPasswordExpiry = undefined;
+    await found.account.save();
+
+    const recipientName = found.accountType === 'school'
+      ? found.account.adminName || found.account.schoolName || ''
+      : found.account.name || '';
     const message = `
       <div style="font-family: Arial, sans-serif; max-width: 500px; margin: 0 auto; padding: 30px; background: #0f0f15; border-radius: 16px; border: 1px solid #1e1b4b;">
         <h2 style="color: #fff; text-align: center; margin-bottom: 20px;">Password Reset OTP</h2>
-        <p style="color: #e2e8f0; font-size: 16px;">Hello,</p>
+        <p style="color: #e2e8f0; font-size: 16px;">Hello ${recipientName},</p>
         <p style="color: #e2e8f0; font-size: 16px;">Your OTP for password reset is:</p>
         <div style="background: #1e1b4b; border-radius: 12px; padding: 20px; text-align: center; margin: 20px 0;">
           <span style="color: #5e17eb; font-size: 36px; font-weight: bold; letter-spacing: 8px;">${otp}</span>
@@ -459,57 +366,56 @@ router.post('/forgot-password', async (req, res) => {
 
     try {
       await sendEmail({
-        email: school.email,
-        subject: 'SchoolCRM - Password Reset OTP',
-        message
+        email,
+        subject: 'School ERP - Password Reset OTP',
+        message,
       });
     } catch (error) {
       console.error('Forgot password email error:', error);
     }
 
-    res.status(200).json({ message: 'OTP sent to your email' });
+    res.status(200).json({
+      message: emailStatus() ? 'OTP sent to your email' : 'Email delivery is not configured. Contact your administrator.',
+      emailConfigured: emailStatus(),
+      ...(process.env.EXPOSE_DEV_OTP === 'true' && process.env.NODE_ENV !== 'production' && { otp }),
+    });
   } catch (error) {
     console.error('Forgot password error:', error);
     res.status(500).json({ message: 'Failed to send OTP. Please try again later.' });
   }
 });
 
-router.post('/verify-otp', async (req, res) => {
+router.post('/verify-otp', otpVerifyLimiter, async (req, res) => {
   try {
-    const { email, otp } = req.body;
+    const email = normalizeIdentifier(req.body.email || req.body.identifier);
+    const { otp } = req.body;
     if (!email || !otp) {
       return res.status(400).json({ message: 'Email and OTP are required' });
     }
-
-    if (!/^\d{6}$/.test(otp)) {
+    if (!/^\d{6}$/.test(String(otp))) {
       return res.status(400).json({ message: 'OTP must be a 6-digit number' });
     }
 
-    const school = await School.findOne({ email });
-    if (!school) {
-      return res.status(404).json({ message: 'No account found with this email' });
+    const found = await findAccountByEmail(email);
+    if (!found || !(await accountInConfiguredSchool(found.account, found.accountType)) || !found.account.otp || !found.account.otpExpiry) {
+      return res.status(400).json({ message: 'Invalid or expired OTP. Please request a new one.' });
     }
-
-    if (!school.otp || !school.otpExpiry) {
-      return res.status(400).json({ message: 'No OTP found. Please request a new one.' });
-    }
-
-    if (Date.now() > school.otpExpiry) {
-      school.otp = undefined;
-      school.otpExpiry = undefined;
-      await school.save();
+    if (Date.now() > found.account.otpExpiry) {
+      found.account.otp = undefined;
+      found.account.otpExpiry = undefined;
+      await found.account.save();
       return res.status(400).json({ message: 'OTP has expired. Please request a new one.' });
     }
-
-    if (school.otp !== otp) {
+    if (!(await verifyOtpHash(found.account.otp, otp))) {
       return res.status(400).json({ message: 'Invalid OTP. Please try again.' });
     }
 
-    school.otp = undefined;
-    school.otpExpiry = undefined;
-    school.resetPasswordToken = 'otp-verified';
-    school.resetPasswordExpiry = Date.now() + 5 * 60 * 1000;
-    await school.save();
+    const resetToken = generateResetToken();
+    found.account.otp = undefined;
+    found.account.otpExpiry = undefined;
+    found.account.resetPasswordToken = hashResetToken(resetToken);
+    found.account.resetPasswordExpiry = Date.now() + 5 * 60 * 1000;
+    await found.account.save();
 
     res.status(200).json({ message: 'OTP verified successfully' });
   } catch (error) {
@@ -518,134 +424,39 @@ router.post('/verify-otp', async (req, res) => {
   }
 });
 
-router.post('/reset-password-otp', async (req, res) => {
+router.post('/reset-password-otp', passwordResetLimiter, async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const email = normalizeIdentifier(req.body.email || req.body.identifier);
+    const { password, confirmPassword } = req.body;
     if (!email || !password) {
       return res.status(400).json({ message: 'Email and password are required' });
     }
-
-    if (password.length < 4) {
-      return res.status(400).json({ message: 'Password must be at least 4 characters' });
+    if (String(password).length < 8) {
+      return res.status(400).json({ message: 'Password must be at least 8 characters' });
+    }
+    if (password !== confirmPassword) {
+      return res.status(400).json({ message: 'Passwords do not match' });
     }
 
-    const school = await School.findOne({ email });
-    if (!school) {
-      return res.status(404).json({ message: 'No account found with this email' });
-    }
-
-    if (school.resetPasswordToken !== 'otp-verified' || !school.resetPasswordExpiry || Date.now() > school.resetPasswordExpiry) {
+    const found = await findAccountByEmail(email);
+    if (!found || !(await accountInConfiguredSchool(found.account, found.accountType)) || !found.account.resetPasswordToken || !found.account.resetPasswordExpiry || Date.now() > found.account.resetPasswordExpiry) {
       return res.status(400).json({ message: 'OTP verification expired. Please verify OTP again.' });
     }
 
-    school.password = password;
-    school.resetPasswordToken = undefined;
-    school.resetPasswordExpiry = undefined;
-    school.otp = undefined;
-    school.otpExpiry = undefined;
-    await school.save();
+    found.account.password = password;
+    found.account.resetPasswordToken = undefined;
+    found.account.resetPasswordExpiry = undefined;
+    found.account.otp = undefined;
+    found.account.otpExpiry = undefined;
+    found.account.passwordChangedAt = new Date();
+    found.account.mustChangePassword = false;
+    found.account.tokenVersion = Number(found.account.tokenVersion || 0) + 1;
+    await found.account.save();
+    if (found.accountType === 'school') invalidateSchoolCache(found.account._id);
 
     res.status(200).json({ message: 'Password reset successful. You can now login.' });
   } catch (error) {
     console.error('Reset password error:', error);
-    res.status(500).json({ message: 'Server error' });
-  }
-});
-
-// Get subscription status
-router.get('/subscription/status', async (req, res) => {
-  try {
-    const token = req.headers.authorization?.split(' ')[1];
-    if (!token) {
-      return res.status(401).json({ message: 'Not authorized' });
-    }
-
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-
-    if (decoded.role === 'superadmin') {
-      return res.json({ 
-        plan: 'superadmin', 
-        isActive: true, 
-        remainingTime: 9999999999999 
-      });
-    }
-
-    const school = await School.findById(decoded.id);
-
-    if (!school) {
-      return res.status(404).json({ message: 'School not found' });
-    }
-
-    // Auto-create subscription if missing
-    let subscription = await Subscription.findOne({ school: school._id });
-    if (!subscription) {
-      subscription = await ensureSubscription(decoded.id);
-    }
-
-    const now = new Date();
-    let isActive = true;
-    let statusMessage = '';
-    let remainingTime = 0;
-    let currentStatus = school.status;
-
-    if (subscription.plan === 'trial') {
-      if (now > subscription.trialEndDate) {
-        isActive = false;
-        statusMessage = 'Trial expired';
-        currentStatus = 'expired';
-        if (school.status !== 'expired') {
-          school.status = 'expired';
-          await school.save();
-        }
-      } else {
-        remainingTime = subscription.trialEndDate - now;
-      }
-    } else {
-      if (!subscription.subscriptionEndDate || now > subscription.subscriptionEndDate) {
-        isActive = false;
-        statusMessage = 'Subscription expired';
-        currentStatus = 'expired';
-        if (school.status !== 'expired') {
-          school.status = 'expired';
-          await school.save();
-        }
-      } else {
-        remainingTime = subscription.subscriptionEndDate - now;
-      }
-    }
-
-    if (school.status === 'suspended') {
-      isActive = false;
-      currentStatus = 'suspended';
-    }
-
-    // Check for latest rejection reason
-    let rejectionReason = null;
-    if (currentStatus !== 'active') {
-      const latestRejectedPayment = await Payment.findOne({ 
-        school: school._id, 
-        paymentStatus: 'rejected' 
-      }).sort({ createdAt: -1 });
-      if (latestRejectedPayment) {
-        rejectionReason = latestRejectedPayment.rejectionReason;
-      }
-    }
-
-    res.json({
-      plan: subscription.plan,
-      isActive,
-      statusMessage,
-      remainingTime,
-      trialStartDate: subscription.trialStartDate,
-      trialEndDate: subscription.trialEndDate,
-      subscriptionStartDate: subscription.subscriptionStartDate,
-      subscriptionEndDate: subscription.subscriptionEndDate,
-      status: currentStatus,
-      rejectionReason,
-      plans: PLANS
-    });
-  } catch (error) {
-    console.error('Subscription status error:', error);
     res.status(500).json({ message: 'Server error' });
   }
 });

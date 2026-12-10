@@ -12,6 +12,16 @@ const DashboardHistorySchema = new mongoose.Schema({
   collectedFees: { type: Number, default: 0 },
   remainingFees: { type: Number, default: 0 },
   pendingDues: { type: Number, default: 0 },
+  totalTeacherSalaries: { type: Number, default: 0 },
+  paidTeacherSalaries: { type: Number, default: 0 },
+  remainingTeacherSalaries: { type: Number, default: 0 },
+  totalPendingSalaries: { type: Number, default: 0 },
+  otherIncome: { type: Number, default: 0 },
+  employeeExpenses: { type: Number, default: 0 },
+  otherExpenses: { type: Number, default: 0 },
+  totalIncome: { type: Number, default: 0 },
+  totalExpenses: { type: Number, default: 0 },
+  netRevenue: { type: Number, default: 0 },
   createdAt: { type: Date, default: Date.now }
 });
 
